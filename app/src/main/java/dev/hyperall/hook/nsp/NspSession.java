@@ -7,12 +7,16 @@ import android.graphics.Rect;
 import android.hardware.display.VirtualDisplay;
 import android.media.Image;
 import android.media.ImageReader;
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaFormat;
 import android.media.projection.MediaProjection;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.util.Log;
+import android.view.Surface;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
@@ -61,13 +65,14 @@ public class NspSession {
     private final int mScreenHeight;
     private final int mDensityDpi;
 
-    private static final int TARGET_FPS = 20;
+    private static final int TARGET_FPS = 30;
     private static final long FRAME_INTERVAL_MS = 1000 / TARGET_FPS;
 
     // 发送分辨率 — 保持手机屏幕比例
     private int mSendWidth;
     private int mSendHeight;
-    // 复用 ByteArrayOutputStream 避免每帧分配
+    // 复用对象避免每帧分配
+    private Bitmap mSourceBitmap;    // 全尺寸源 Bitmap（复用）
     private Bitmap mScaledBitmap;
     private ByteArrayOutputStream mJpegBuffer;
 
@@ -76,6 +81,10 @@ public class NspSession {
     private final Semaphore mFrameReady = new Semaphore(0, true);
 
     private static final String CAST_FLAG_FILE = "/data/local/tmp/hyperall_casting";
+
+    // H.264 硬编码器
+    private MediaCodec mEncoder;
+    private boolean mUseH264 = true;  // 尝试 H.264，失败回退 JPEG
 
     public static void start(MediaProjection projection, String dongleIp, int port) {
         if (sInstance != null) { stop(); }
@@ -156,6 +165,7 @@ public class NspSession {
         mSendHeight = mSendHeight & ~1;
 
         // 预分配复用对象
+        mSourceBitmap = Bitmap.createBitmap(mScreenWidth, mScreenHeight, Bitmap.Config.ARGB_8888);
         mScaledBitmap = Bitmap.createBitmap(mSendWidth, mSendHeight, Bitmap.Config.ARGB_8888);
         mJpegBuffer = new ByteArrayOutputStream(65536);
     }
@@ -176,8 +186,6 @@ public class NspSession {
                 @Override
                 public void onError(String msg) {
                     debugLog("NSP error: " + msg);
-                    // 不直接 stop，让 sender 线程检测到 send 失败后重连
-                    // 只在非投屏状态下才 stop
                     if (!mStreaming) stop();
                 }
             });
@@ -185,65 +193,38 @@ public class NspSession {
             mProjection.registerCallback(new MediaProjection.Callback() {
                 @Override
                 public void onStop() {
-                    // 直接查询 PowerManager，不依赖可能收不到的广播
                     boolean interactive = isScreenInteractive();
                     debugLog("Projection onStop, interactive=" + interactive);
                     if (interactive) {
-                        // 屏幕亮着 → 用户主动停止
                         stop();
                     } else {
-                        // 屏幕关闭 → 系统行为，保持会话存活继续投帧
                         debugLog("Screen off projection stop, keeping session alive");
                     }
                 }
             }, new Handler(Looper.getMainLooper()));
 
-            // 获取 app context（供 isScreenInteractive 使用）
+            // 获取 app context
             Class<?> atClass = Class.forName("android.app.ActivityThread");
             mAppContext = ((android.app.Application) atClass.getMethod("currentApplication").invoke(null));
 
-            // V5 方案: VD(null) → ImageReader+listener → resize(dpi=1) → setSurface
-            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-            new Handler(Looper.getMainLooper()).post(() -> {
-                try {
-                    mVirtualDisplay = mProjection.createVirtualDisplay(
-                            "capture", mScreenWidth, mScreenHeight, mDensityDpi,
-                            0x10, null, null, null);
-
-                    mImageReader = ImageReader.newInstance(
-                            mScreenWidth, mScreenHeight, android.graphics.PixelFormat.RGBA_8888, 4);
-
-                    // listener 在 setSurface 之前注册
-                    mImageThread = new HandlerThread("img-cb");
-                    mImageThread.start();
-                    mImageReader.setOnImageAvailableListener(reader -> {
-                        Image img = reader.acquireLatestImage();
-                        if (img == null) return;
-                        Image old = mLatestImage.getAndSet(img);
-                        if (old != null) try { old.close(); } catch (Exception ignored) {}
-                        mFrameReady.release();
-                    }, new Handler(mImageThread.getLooper()));
-
-                    mVirtualDisplay.resize(mScreenWidth, mScreenHeight, 1);
-                    mVirtualDisplay.setSurface(mImageReader.getSurface());
-                    debugLog("VD ready, state=" + mVirtualDisplay.getDisplay().getState());
-
-                } catch (Throwable t) {
-                    debugLog("VD FAILED: " + t);
-                } finally {
-                    latch.countDown();
-                }
-            });
-            latch.await(5, java.util.concurrent.TimeUnit.SECONDS);
-
-            if (mVirtualDisplay == null || mImageReader == null) {
-                debugLog("VD or IR null");
-                return;
+            // 尝试 H.264 硬编码（VirtualDisplay → MediaCodec Surface → H.264 NALU）
+            if (mUseH264 && startH264Encoder()) {
+                debugLog("H.264 encoder started, using hardware encoding");
+            } else {
+                // 回退: JPEG 软编码（ImageReader → Bitmap → JPEG）
+                debugLog("H.264 unavailable, falling back to JPEG");
+                mUseH264 = false;
+                startJpegCapture();
             }
 
             mStreaming = true;
             setCastFlag(true);
-            startFrameSender();
+
+            if (mUseH264) {
+                startH264Sender();
+            } else {
+                startFrameSender();
+            }
 
             mProtocol.startReceive();
             mProtocol.sendOnline();
@@ -254,9 +235,165 @@ public class NspSession {
         }
     }
 
+    // ========== H.264 硬编码路径 ==========
+
+    /**
+     * 初始化 MediaCodec H.264 编码器，VirtualDisplay 直接输出到编码器 Surface
+     * 相比 JPEG 路径：省去 ImageReader → Bitmap → Canvas → JPEG 全部 CPU 开销
+     */
+    private boolean startH264Encoder() {
+        try {
+            MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC,
+                    mScreenWidth, mScreenHeight);
+            format.setInteger(MediaFormat.KEY_BIT_RATE, 4_000_000);  // 4 Mbps
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, TARGET_FPS);
+            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);  // 每 2 秒一个关键帧
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+            // Baseline profile 兼容性最好
+            format.setInteger(MediaFormat.KEY_PROFILE,
+                    MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
+            format.setInteger(MediaFormat.KEY_LEVEL,
+                    MediaCodecInfo.CodecProfileLevel.AVCLevel31);
+
+            mEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            mEncoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            Surface inputSurface = mEncoder.createInputSurface();
+            mEncoder.start();
+
+            // VirtualDisplay 直接渲染到编码器 Surface（GPU 零拷贝）
+            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+            new Handler(Looper.getMainLooper()).post(() -> {
+                try {
+                    mVirtualDisplay = mProjection.createVirtualDisplay(
+                            "cast-h264", mScreenWidth, mScreenHeight, mDensityDpi,
+                            0x10, inputSurface, null, null);
+                    debugLog("H264 VD created");
+                } catch (Throwable t) {
+                    debugLog("H264 VD failed: " + t);
+                } finally {
+                    latch.countDown();
+                }
+            });
+            latch.await(5, TimeUnit.SECONDS);
+
+            return mVirtualDisplay != null;
+        } catch (Throwable t) {
+            debugLog("H264 encoder init failed: " + t);
+            cleanupEncoder();
+            return false;
+        }
+    }
+
+    /** H.264 编码帧发送线程 */
+    private void startH264Sender() {
+        Thread sender = new Thread(() -> {
+            int sent = 0, reconnects = 0;
+            long lastPingTime = 0;
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            debugLog("H264 sender started");
+
+            while (mStreaming) {
+                try {
+                    // 心跳
+                    long now = System.currentTimeMillis();
+                    if (now - lastPingTime > 3000 && mProtocol != null) {
+                        try {
+                            mProtocol.sendPing();
+                            lastPingTime = now;
+                        } catch (Exception e) {
+                            debugLog("Ping failed: " + e.getMessage());
+                            if (!tryReconnect(reconnects)) break;
+                            reconnects++;
+                            continue;
+                        }
+                    }
+
+                    // 从 MediaCodec 读取编码后的 H.264 数据
+                    int outputIndex = mEncoder.dequeueOutputBuffer(info, 10_000); // 10ms 超时
+                    if (outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                        continue;
+                    }
+                    if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        debugLog("H264 output format: " + mEncoder.getOutputFormat());
+                        continue;
+                    }
+                    if (outputIndex < 0) continue;
+
+                    ByteBuffer outputBuffer = mEncoder.getOutputBuffer(outputIndex);
+                    if (outputBuffer != null && info.size > 0) {
+                        byte[] data = new byte[info.size];
+                        outputBuffer.get(data);
+
+                        // 发送 H.264 帧
+                        mProtocol.sendVideoFrameDirect(data, 0, data.length,
+                                mScreenWidth, mScreenHeight, NspProtocol.FMT_H264);
+                        sent++;
+                        if (sent <= 5 || sent % 100 == 0) debugLog("H264 frame #" + sent + " size=" + data.length);
+                    }
+                    mEncoder.releaseOutputBuffer(outputIndex, false);
+
+                } catch (Exception e) {
+                    debugLog("H264 send err: " + e.getMessage());
+                    if (mStreaming) {
+                        if (!tryReconnect(reconnects)) break;
+                        reconnects++;
+                    }
+                }
+            }
+            debugLog("H264 sender exit: sent=" + sent + " reconnects=" + reconnects);
+        }, "h264-sender");
+        sender.setDaemon(true);
+        sender.start();
+    }
+
+    private void cleanupEncoder() {
+        if (mEncoder != null) {
+            try { mEncoder.stop(); } catch (Exception ignored) {}
+            try { mEncoder.release(); } catch (Exception ignored) {}
+            mEncoder = null;
+        }
+    }
+
+    // ========== JPEG 软编码路径（ImageReader 回退） ==========
+
+    private void startJpegCapture() {
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        new Handler(Looper.getMainLooper()).post(() -> {
+            try {
+                mVirtualDisplay = mProjection.createVirtualDisplay(
+                        "capture", mScreenWidth, mScreenHeight, mDensityDpi,
+                        0x10, null, null, null);
+
+                mImageReader = ImageReader.newInstance(
+                        mScreenWidth, mScreenHeight, android.graphics.PixelFormat.RGBA_8888, 4);
+
+                mImageThread = new HandlerThread("img-cb");
+                mImageThread.start();
+                mImageReader.setOnImageAvailableListener(reader -> {
+                    Image img = reader.acquireLatestImage();
+                    if (img == null) return;
+                    Image old = mLatestImage.getAndSet(img);
+                    if (old != null) try { old.close(); } catch (Exception ignored) {}
+                    mFrameReady.release();
+                }, new Handler(mImageThread.getLooper()));
+
+                mVirtualDisplay.resize(mScreenWidth, mScreenHeight, 1);
+                mVirtualDisplay.setSurface(mImageReader.getSurface());
+                debugLog("JPEG VD ready");
+            } catch (Throwable t) {
+                debugLog("JPEG VD FAILED: " + t);
+            } finally {
+                latch.countDown();
+            }
+        });
+        try { latch.await(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+    }
+
     private void stopInternal() {
         mStreaming = false;
         setCastFlag(false);
+        cleanupEncoder();
         if (mImageReader != null) {
             mImageReader.setOnImageAvailableListener(null, null);
             mImageReader.close();
@@ -266,6 +403,7 @@ public class NspSession {
         if (mVirtualDisplay != null) { mVirtualDisplay.release(); mVirtualDisplay = null; }
         if (mProtocol != null) { mProtocol.disconnect(); mProtocol = null; }
         if (mScaledBitmap != null) { mScaledBitmap.recycle(); mScaledBitmap = null; }
+        if (mSourceBitmap != null) { mSourceBitmap.recycle(); mSourceBitmap = null; }
         Image img = mLatestImage.getAndSet(null);
         if (img != null) try { img.close(); } catch (Exception ignored) {}
         FileLog.i(TAG, "Session stopped");
@@ -284,10 +422,11 @@ public class NspSession {
             } else if (msgType == 0x02) {
                 if (!mGotFirstVsta) {
                     mGotFirstVsta = true;
-                    mProtocol.sendVideoReady(mScreenWidth, mScreenHeight, TARGET_FPS, NspProtocol.FMT_MJPEG);
-                    debugLog("VOK sent");
+                    int fmt = mUseH264 ? NspProtocol.FMT_H264 : NspProtocol.FMT_MJPEG;
+                    mProtocol.sendVideoReady(mScreenWidth, mScreenHeight, TARGET_FPS, fmt);
+                    debugLog("VOK sent (fmt=" + (mUseH264 ? "H264" : "MJPEG") + ")");
                     Thread.sleep(100);
-                    mProtocol.sendVideoInit(mScreenWidth, mScreenHeight, TARGET_FPS, NspProtocol.FMT_MJPEG);
+                    mProtocol.sendVideoInit(mScreenWidth, mScreenHeight, TARGET_FPS, fmt);
                     debugLog("VideoInit sent");
                     mCanSend = true;
                     debugLog("Live sending ENABLED");
@@ -441,23 +580,24 @@ public class NspSession {
         Image.Plane plane = image.getPlanes()[0];
         ByteBuffer buffer = plane.getBuffer();
 
-        Bitmap bmp = Bitmap.createBitmap(image.getWidth(), image.getHeight(), Bitmap.Config.ARGB_8888);
+        // 复用 mSourceBitmap，避免每帧 createBitmap
         buffer.rewind();
-        bmp.copyPixelsFromBuffer(buffer);
+        mSourceBitmap.copyPixelsFromBuffer(buffer);
 
         // 缩放到目标分辨率
         Canvas canvas = new Canvas(mScaledBitmap);
-        canvas.drawBitmap(bmp, null, new Rect(0, 0, mSendWidth, mSendHeight), null);
-        bmp.recycle();
+        canvas.drawBitmap(mSourceBitmap, null, new Rect(0, 0, mSendWidth, mSendHeight), null);
 
-        // JPEG 70% — 在 240x320 同屏器上肉眼无区别，帧大小减半
+        // JPEG 70%
         mJpegBuffer.reset();
         mScaledBitmap.compress(Bitmap.CompressFormat.JPEG, 70, mJpegBuffer);
 
         byte[] jpeg = mJpegBuffer.toByteArray();
 
         if (jpeg.length > 0) {
-            mProtocol.sendVideoFrame(jpeg, mSendWidth, mSendHeight, NspProtocol.FMT_MJPEG);
+            // 零拷贝发送：复用 header 缓冲区，避免每帧 ByteBuffer.allocate
+            mProtocol.sendVideoFrameDirect(jpeg, 0, jpeg.length,
+                    mSendWidth, mSendHeight, NspProtocol.FMT_MJPEG);
         }
     }
 }

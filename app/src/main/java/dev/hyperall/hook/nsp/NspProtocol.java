@@ -77,6 +77,9 @@ public class NspProtocol {
     private int mSeq = 0;
     private int mFrameLogCount = 0;
 
+    // 复用发送缓冲区（避免每帧 allocate）
+    private final byte[] mSendHeader = new byte[48]; // NSP头 + VDAT头
+
     /**
      * 接收回调
      */
@@ -431,6 +434,49 @@ public class NspProtocol {
         if (mOut != null) {
             mOut.write(buf.array(), 0, 16);
             mOut.flush();
+        }
+    }
+
+    /**
+     * 零拷贝帧发送：复用 mSendHeader 缓冲区，避免每帧 ByteBuffer.allocate
+     * 直接写入 OutputStream，减少一次内存拷贝
+     */
+    public synchronized void sendVideoFrameDirect(byte[] frameData, int offset, int length,
+                                                   int width, int height, int format) throws IOException {
+        if (!mConnected || mOut == null || frameData == null) return;
+
+        // 填充复用的 header buffer
+        byte[] hdr = mSendHeader;
+        int totalLen = 48 + length;
+
+        // NSP 头 (24字节)
+        writeLE(hdr, 0, totalLen);
+        writeLE(hdr, 4, DIR_PHONE);
+        writeLE(hdr, 8, 0x02);
+        writeLE(hdr, 12, mRemoteConnId);
+        writeLE(hdr, 16, 0x00000102);
+        writeLE(hdr, 20, 0);
+
+        // VDAT 头 (24字节)
+        long ts = System.currentTimeMillis();
+        hdr[24] = (byte)(ts); hdr[25] = (byte)(ts>>8);
+        hdr[26] = (byte)(ts>>16); hdr[27] = (byte)(ts>>24);
+        hdr[28] = (byte)(ts>>32); hdr[29] = (byte)(ts>>40);
+        hdr[30] = (byte)(ts>>48); hdr[31] = (byte)(ts>>56);
+        writeLE16(hdr, 32, 240);
+        writeLE16(hdr, 34, 320);
+        writeLE16(hdr, 36, 0);
+        writeLE16(hdr, 38, format);
+        writeLE(hdr, 40, 0);
+        writeLE(hdr, 44, length);
+
+        try {
+            mOut.write(hdr, 0, 48);
+            mOut.write(frameData, offset, length);
+            mOut.flush();
+        } catch (IOException e) {
+            FileLog.w(TAG, "sendVideoFrameDirect error", e);
+            throw e;
         }
     }
 
