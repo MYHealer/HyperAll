@@ -1,0 +1,17 @@
+# Built outputs
+*.iml
+.gradle
+/local.properties
+/.idea
+.DS_Store
+/build
+/app/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+
+# Reverse engineering / large files
+*.apk
+decompiled/
+reverse/
