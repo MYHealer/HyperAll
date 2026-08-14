@@ -78,7 +78,7 @@ public class NspProtocol {
     private int mFrameLogCount = 0;
 
     // 复用发送缓冲区（避免每帧 allocate）
-    private final byte[] mSendHeader = new byte[48]; // NSP头 + VDAT头
+    private byte[] mSendBuffer = new byte[48 + 1024 * 128]; // header 48 + 最大 JPEG 128KB
 
     /**
      * 接收回调
@@ -438,41 +438,46 @@ public class NspProtocol {
     }
 
     /**
-     * 零拷贝帧发送：复用 mSendHeader 缓冲区，避免每帧 ByteBuffer.allocate
-     * 直接写入 OutputStream，减少一次内存拷贝
+     * 零拷贝帧发送：复用 mSendBuffer，header + data 合并为单次 write
      */
     public synchronized void sendVideoFrameDirect(byte[] frameData, int offset, int length,
                                                    int width, int height, int format) throws IOException {
         if (!mConnected || mOut == null || frameData == null) return;
+        if (48 + length > mSendBuffer.length) {
+            // 帧数据超出缓冲区，扩容
+            mSendBuffer = new byte[48 + length];
+        }
 
-        // 填充复用的 header buffer
-        byte[] hdr = mSendHeader;
+        byte[] buf = mSendBuffer;
         int totalLen = 48 + length;
 
         // NSP 头 (24字节)
-        writeLE(hdr, 0, totalLen);
-        writeLE(hdr, 4, DIR_PHONE);
-        writeLE(hdr, 8, 0x02);
-        writeLE(hdr, 12, mRemoteConnId);
-        writeLE(hdr, 16, 0x00000102);
-        writeLE(hdr, 20, 0);
+        writeLE(buf, 0, totalLen);
+        writeLE(buf, 4, DIR_PHONE);
+        writeLE(buf, 8, 0x02);
+        writeLE(buf, 12, mRemoteConnId);
+        writeLE(buf, 16, 0x00000102);
+        writeLE(buf, 20, 0);
 
         // VDAT 头 (24字节)
         long ts = System.currentTimeMillis();
-        hdr[24] = (byte)(ts); hdr[25] = (byte)(ts>>8);
-        hdr[26] = (byte)(ts>>16); hdr[27] = (byte)(ts>>24);
-        hdr[28] = (byte)(ts>>32); hdr[29] = (byte)(ts>>40);
-        hdr[30] = (byte)(ts>>48); hdr[31] = (byte)(ts>>56);
-        writeLE16(hdr, 32, 240);
-        writeLE16(hdr, 34, 320);
-        writeLE16(hdr, 36, 0);
-        writeLE16(hdr, 38, format);
-        writeLE(hdr, 40, 0);
-        writeLE(hdr, 44, length);
+        buf[24] = (byte)(ts); buf[25] = (byte)(ts>>8);
+        buf[26] = (byte)(ts>>16); buf[27] = (byte)(ts>>24);
+        buf[28] = (byte)(ts>>32); buf[29] = (byte)(ts>>40);
+        buf[30] = (byte)(ts>>48); buf[31] = (byte)(ts>>56);
+        writeLE16(buf, 32, 240);
+        writeLE16(buf, 34, 320);
+        writeLE16(buf, 36, 0);
+        writeLE16(buf, 38, format);
+        writeLE(buf, 40, 0);
+        writeLE(buf, 44, length);
+
+        // JPEG 数据拷贝到发送缓冲区
+        System.arraycopy(frameData, offset, buf, 48, length);
 
         try {
-            mOut.write(hdr, 0, 48);
-            mOut.write(frameData, offset, length);
+            // 单次 write，避免两次 TCP 发送的开销
+            mOut.write(buf, 0, totalLen);
             mOut.flush();
         } catch (IOException e) {
             FileLog.w(TAG, "sendVideoFrameDirect error", e);

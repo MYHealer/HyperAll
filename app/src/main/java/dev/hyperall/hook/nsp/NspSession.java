@@ -61,7 +61,7 @@ public class NspSession {
     private final int mScreenHeight;
     private final int mDensityDpi;
 
-    private static final int TARGET_FPS = 30;
+    private static final int TARGET_FPS = 20;
     private static final long FRAME_INTERVAL_MS = 1000 / TARGET_FPS;
 
     // 发送分辨率 — 保持手机屏幕比例
