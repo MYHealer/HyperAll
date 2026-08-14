@@ -422,9 +422,9 @@ public class NspProtocol {
     }
 
     /**
-     * 发送心跳
+     * 发送心跳（synchronized 保护 mOut 不被视频帧写入交错）
      */
-    public void sendPing() throws IOException {
+    public synchronized void sendPing() throws IOException {
         ByteBuffer buf = ByteBuffer.allocate(16);
         buf.order(ByteOrder.LITTLE_ENDIAN);
         buf.putInt(16);
@@ -595,7 +595,7 @@ public class NspProtocol {
      */
     public boolean reconnect() {
         debugLog("Reconnecting...");
-        mConnected = false; // 先断开，避免 receiveLoop 触发 onError
+        mConnected = false;
         mOnline = false;
         try {
             if (mSocket != null && !mSocket.isClosed()) mSocket.close();
@@ -606,10 +606,24 @@ public class NspProtocol {
         mGotRemoteConnId = false;
         mReceiveThread = null;
 
-        // 重新连接
+        // 重新连接 + 重新绑定 WiFi
         try {
             Network wifiNetwork = findWifiNetwork();
             if (wifiNetwork != null) {
+                // 重新绑定进程到 WiFi 网络（防止系统切回移动数据）
+                try {
+                    Context ctx = (Context) Class.forName("android.app.ActivityThread")
+                            .getMethod("currentApplication").invoke(null);
+                    if (ctx != null) {
+                        ConnectivityManager cm = (ConnectivityManager)
+                                ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                        if (cm != null) {
+                            cm.bindProcessToNetwork(wifiNetwork);
+                            debugLog("WiFi re-bound on reconnect");
+                        }
+                    }
+                } catch (Throwable ignored) {}
+
                 try {
                     mSocket = wifiNetwork.getSocketFactory().createSocket();
                 } catch (Throwable t) {

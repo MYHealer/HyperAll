@@ -106,9 +106,13 @@ public class CastForegroundService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        // 处理通知栏"息屏"按钮
+        // 处理通知栏按钮
         if (intent != null && "TOGGLE_SLEEP".equals(intent.getAction())) {
             toggleOverlay();
+            return START_STICKY;
+        }
+        if (intent != null && "SWITCH_MODE".equals(intent.getAction())) {
+            dev.hyperall.hook.nsp.NspSession.sendRemoteKey(24); // 模拟 volum_add
             return START_STICKY;
         }
 

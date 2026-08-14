@@ -809,7 +809,7 @@ public class CasterHook {
                         .setId("hyperall_airkan_" + methodName)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
-                            FileLog.i(TAG, "Airkan cmd: " + methodName + " keyCode=" + keyCode);
+                            Log.w(TAG, "Airkan cmd: " + methodName + " keyCode=" + keyCode);
                             if (keyCode > 0) {
                                 try {
                                     Class<?> atClass = Class.forName("android.app.ActivityThread");
@@ -823,9 +823,9 @@ public class CasterHook {
                         });
                 hooked++;
             }
-            FileLog.i(TAG, "Airkan SDK hook registered: " + hooked + " methods");
+            Log.w(TAG, "Airkan SDK hook registered: " + hooked + " methods");
         } catch (Throwable t) {
-            FileLog.w(TAG, "Airkan SDK hook failed: " + t.getMessage());
+            Log.w(TAG, "Airkan SDK hook failed: " + t.getMessage());
         }
     }
 

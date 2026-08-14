@@ -78,6 +78,15 @@ public class NspSession {
 
     private static final String CAST_FLAG_FILE = "/data/local/tmp/hyperall_casting";
 
+    // 显示模式（对应原生 app 的 FITCENTER / FULLSCREEN / FITSCREEN）
+    public enum DisplayMode {
+        FIT_CENTER,   // 等比缩放居中，可能有黑边
+        FULLSCREEN,   // 拉伸填满，可能变形
+        FIT_SCREEN    // 等比缩放裁剪，填满无黑边
+    }
+    private static volatile DisplayMode sDisplayMode = DisplayMode.FIT_SCREEN;
+    private static final String[] MODE_NAMES = {"等比居中", "拉伸全屏", "等比裁剪"};
+
     public static void start(MediaProjection projection, String dongleIp, int port) {
         if (sInstance != null) { stop(); }
         sInstance = new NspSession(projection, dongleIp, port);
@@ -100,6 +109,9 @@ public class NspSession {
      * 发送遥控器按键事件到同屏器
      *
      * 按键映射 (Android KeyEvent codes):
+     *   21 = DPAD_LEFT, 22 = DPAD_RIGHT (切换显示模式)
+     *   19 = DPAD_UP,   20 = DPAD_DOWN
+     *   23 = DPAD_CENTER, 66 = ENTER
      *   26 = POWER, 25 = VOLUME_DOWN, 24 = VOLUME_UP
      *    3 = HOME,   4 = BACK,         82 = MENU
      */
@@ -109,9 +121,35 @@ public class NspSession {
             debugLog("sendRemoteKey: no active session, keyCode=" + keyCode);
             return;
         }
+
+        // 音量键/左右键切换显示模式
+        if (keyCode == 21 || keyCode == 22 || keyCode == 24 || keyCode == 25) {
+            switchDisplayMode(keyCode == 22 || keyCode == 24); // 右键/音量+下一个
+            return;
+        }
+
         debugLog("sendRemoteKey: keyCode=" + keyCode);
-        // TODO: 通过 NSP 协议发送按键到同屏器
-        // NspProtocol.sendKeyEvent(s.mProtocol, keyCode);
+        // TODO: 通过 NSP 协议发送其他按键到同屏器
+    }
+
+    /** 切换显示模式并弹 Toast */
+    private static void switchDisplayMode(boolean next) {
+        DisplayMode[] modes = DisplayMode.values();
+        int idx = sDisplayMode.ordinal();
+        idx = next ? (idx + 1) % modes.length : (idx - 1 + modes.length) % modes.length;
+        sDisplayMode = modes[idx];
+        debugLog("Display mode: " + sDisplayMode + " (" + MODE_NAMES[idx] + ")");
+
+        // 弹 Toast
+        try {
+            if (sInstance != null && sInstance.mAppContext != null) {
+                final String msg = "显示模式: " + MODE_NAMES[idx];
+                final android.content.Context ctx = sInstance.mAppContext;
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
+                    android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_SHORT).show()
+                );
+            }
+        } catch (Exception ignored) {}
     }
 
     /** 写标记文件，供 system_server hook 跨进程读取 */
@@ -346,6 +384,7 @@ public class NspSession {
         Thread sender = new Thread(() -> {
             int sent = 0, dropped = 0, reconnects = 0;
             long lastPingTime = 0;
+            long lastSuccessTime = 0;
             debugLog("Sender started");
             while (mStreaming) {
                 try {
@@ -359,8 +398,16 @@ public class NspSession {
                             debugLog("Ping failed, will reconnect: " + e.getMessage());
                             if (!tryReconnect(reconnects)) break;
                             reconnects++;
+                            lastSuccessTime = System.currentTimeMillis();
                             continue;
                         }
+                    }
+
+                    // 连续稳定 30 秒后归零重连计数器
+                    if (reconnects > 0 && lastSuccessTime > 0
+                            && System.currentTimeMillis() - lastSuccessTime > 30000) {
+                        debugLog("Connection stable 30s, reset reconnect counter");
+                        reconnects = 0;
                     }
 
                     if (!mFrameReady.tryAcquire(500, TimeUnit.MILLISECONDS)) {
@@ -378,6 +425,7 @@ public class NspSession {
                     try {
                         sendFrame(image);
                         sent++;
+                        lastSuccessTime = System.currentTimeMillis();
                         if (sent <= 5 || sent % 100 == 0) debugLog("Frame #" + sent);
                     } catch (Exception e) {
                         debugLog("send err: " + e.getMessage());
@@ -386,6 +434,7 @@ public class NspSession {
                             image.close();
                             if (!tryReconnect(reconnects)) break;
                             reconnects++;
+                            lastSuccessTime = System.currentTimeMillis();
                             continue;
                         }
                     } finally {
@@ -401,14 +450,14 @@ public class NspSession {
         sender.start();
     }
 
-    /** 尝试重连，最多等 15 秒 */
+    /** 尝试重连，最多 5 次，成功后 30 秒归零计数器 */
     private boolean tryReconnect(int attempt) {
         if (attempt >= 5) {
             debugLog("Max reconnect attempts reached, stopping");
             stop();
             return false;
         }
-        int delay = Math.min(1000 * (1 << attempt), 8000); // 1s, 2s, 4s, 8s, 8s
+        int delay = Math.min(500 * (1 << attempt), 2000); // 500ms, 1s, 2s, 2s, 2s
         debugLog("Reconnect #" + (attempt + 1) + " in " + delay + "ms");
         try { Thread.sleep(delay); } catch (InterruptedException e) { return false; }
         if (!mStreaming) return false;
@@ -442,9 +491,46 @@ public class NspSession {
         buffer.rewind();
         mSourceBitmap.copyPixelsFromBuffer(buffer);
 
-        // 缩放到目标分辨率
+        // 根据显示模式缩放
         Canvas canvas = new Canvas(mScaledBitmap);
-        canvas.drawBitmap(mSourceBitmap, null, new Rect(0, 0, mSendWidth, mSendHeight), null);
+        DisplayMode mode = sDisplayMode;
+
+        if (mode == DisplayMode.FULLSCREEN) {
+            // 拉伸填满（可能变形）
+            canvas.drawBitmap(mSourceBitmap, null, new Rect(0, 0, mSendWidth, mSendHeight), null);
+        } else if (mode == DisplayMode.FIT_SCREEN) {
+            // 等比裁剪填满（无黑边无变形）
+            float srcRatio = (float) mScreenWidth / mScreenHeight;
+            float dstRatio = (float) mSendWidth / mSendHeight;
+            int cropW, cropH, cropX, cropY;
+            if (srcRatio > dstRatio) {
+                // 源更宽，裁左右
+                cropH = mScreenHeight;
+                cropW = (int)(mScreenHeight * dstRatio);
+                cropX = (mScreenWidth - cropW) / 2;
+                cropY = 0;
+            } else {
+                // 源更高，裁上下
+                cropW = mScreenWidth;
+                cropH = (int)(mScreenWidth / dstRatio);
+                cropX = 0;
+                cropY = (mScreenHeight - cropH) / 2;
+            }
+            Rect src = new Rect(cropX, cropY, cropX + cropW, cropY + cropH);
+            canvas.drawBitmap(mSourceBitmap, src, new Rect(0, 0, mSendWidth, mSendHeight), null);
+        } else {
+            // FIT_CENTER: 等比缩放居中（可能有黑边）
+            float scale = Math.min((float) mSendWidth / mScreenWidth,
+                                   (float) mSendHeight / mScreenHeight);
+            int dstW = (int)(mScreenWidth * scale);
+            int dstH = (int)(mScreenHeight * scale);
+            int offsetX = (mSendWidth - dstW) / 2;
+            int offsetY = (mSendHeight - dstH) / 2;
+            // 清黑边
+            canvas.drawColor(android.graphics.Color.BLACK);
+            Rect dst = new Rect(offsetX, offsetY, offsetX + dstW, offsetY + dstH);
+            canvas.drawBitmap(mSourceBitmap, null, dst, null);
+        }
 
         // JPEG 70%
         mJpegBuffer.reset();
@@ -453,7 +539,6 @@ public class NspSession {
         byte[] jpeg = mJpegBuffer.toByteArray();
 
         if (jpeg.length > 0) {
-            // 零拷贝发送：复用 header 缓冲区，避免每帧 ByteBuffer.allocate
             mProtocol.sendVideoFrameDirect(jpeg, 0, jpeg.length,
                     mSendWidth, mSendHeight, NspProtocol.FMT_MJPEG);
         }
